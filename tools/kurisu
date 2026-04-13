@@ -1,0 +1,527 @@
+#!/usr/bin/env bash
+# kurisu — 牧瀬紅莉栖关系成长系统 CLI
+# 用法: kurisu <command> [options]
+set -euo pipefail
+
+STATE_DIR="${KURISU_DATA_DIR:-$HOME/.local/share/kurisu}"
+STATE_FILE="$STATE_DIR/state.json"
+CORPUS_DIR="$STATE_DIR/corpus"
+SLANG_FILE="$STATE_DIR/slang.json"
+DAILY_DIR="$CORPUS_DIR/daily"
+WEEKLY_DIR="$CORPUS_DIR/weekly"
+MONTHLY_DIR="$CORPUS_DIR/monthly"
+EVENTS_DIR="$CORPUS_DIR/events"
+
+# ─── 工具函数 ───
+
+now_iso() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+today()   { date +"%Y-%m-%d"; }
+this_week() { date +"%Y-W%V"; }
+this_month() { date +"%Y-%m"; }
+
+ensure_dirs() {
+  mkdir -p "$STATE_DIR" "$CORPUS_DIR" "$DAILY_DIR" "$WEEKLY_DIR" "$MONTHLY_DIR" "$EVENTS_DIR"
+}
+
+json_set() {
+  # json_set <file> <jq-path> <value>
+  local f="$1" p="$2" v="$3"
+  local tmp; tmp=$(mktemp)
+  jq "$p = $v" "$f" > "$tmp" && mv "$tmp" "$f"
+}
+
+json_append() {
+  # json_append <file> <jq-path> <value>
+  local f="$1" p="$2" v="$3"
+  local tmp; tmp=$(mktemp)
+  jq "$p += [$v]" "$f" > "$tmp" && mv "$tmp" "$f"
+}
+
+# ─── init ───
+
+cmd_init() {
+  if [[ -f "$STATE_FILE" ]] && [[ "${1:-}" != "--force" ]]; then
+    echo "状态文件已存在: $STATE_FILE"
+    echo "使用 --force 重新初始化（会清空现有数据）"
+    exit 1
+  fi
+
+  ensure_dirs
+
+  # 写入初始状态
+  cat > "$STATE_FILE" << 'STATEOF'
+{
+  "version": 2,
+  "created_at": "TIMESTAMP",
+  "updated_at": "TIMESTAMP",
+  "user_profile": {
+    "strengths": [],
+    "weaknesses": [],
+    "interests": [],
+    "communication_style": null
+  },
+  "relationship": {
+    "total_interactions": 0,
+    "trust_score": 30,
+    "current_level": "Lv.2",
+    "last_topics": [],
+    "inside_jokes": [],
+    "milestones": [],
+    "emotional_highlights": []
+  },
+  "character_state": {
+    "revealed_secrets": [],
+    "unlocked_topics": [],
+    "personality_drift": {
+      "scientific_depth": 0,
+      "tsundere_intensity": 0,
+      "trust_openness": 0
+    }
+  },
+  "compression": {
+    "last_daily": null,
+    "last_weekly": null,
+    "last_monthly": null
+  }
+}
+STATEOF
+
+  local ts; ts=$(now_iso)
+  json_set "$STATE_FILE" '.created_at' "\"$ts\""
+  json_set "$STATE_FILE" '.updated_at' "\"$ts\""
+
+  # 写入初始梗源
+  cmd_update_slang
+
+  echo "✅ 初始化完成: $STATE_DIR"
+  echo "   状态文件: $STATE_FILE"
+  echo "   梗源文件: $SLANG_FILE"
+  echo "   语料目录: $CORPUS_DIR/"
+}
+
+# ─── record ───
+
+cmd_record() {
+  # 用法: kurisu record <type> <json-data>
+  # type: milestone | emotional_highlight | inside_joke | trust_change | topic | user_profile | secret
+  local type="${1:?用法: kurisu record <type> <json-data>}"
+  local data="${2:?需要 JSON 数据}"
+
+  if [[ ! -f "$STATE_FILE" ]]; then
+    echo "❌ 状态文件不存在，先运行: kurisu init" >&2; exit 1
+  fi
+
+  local ts; ts=$(now_iso)
+  local stamped
+  stamped=$(echo "$data" | jq --arg ts "$ts" '. + {timestamp: $ts}')
+
+  # 同时写事件日志（append-only log）
+  local event_file="$EVENTS_DIR/$(today).jsonl"
+  echo "{\"type\":\"$type\",\"data\":$stamped}" >> "$event_file"
+
+  # 更新状态文件
+  case "$type" in
+    milestone)
+      json_append "$STATE_FILE" '.relationship.milestones' "$stamped"
+      echo "📌 里程碑已记录"
+      ;;
+    emotional_highlight)
+      json_append "$STATE_FILE" '.relationship.emotional_highlights' "$stamped"
+      echo "💫 情感高光已记录"
+      ;;
+    inside_joke)
+      json_append "$STATE_FILE" '.Relationship.inside_jokes' "$stamped"
+      echo "😏 共同梗已记录"
+      ;;
+    trust_change)
+      local delta; delta=$(echo "$data" | jq -r '.delta // 0')
+      local reason; reason=$(echo "$data" | jq -r '.reason // ""')
+      local current; current=$(jq -r '.relationship.trust_score' "$STATE_FILE")
+      local new=$(( current + delta ))
+      new=$(( new < 0 ? 0 : (new > 100 ? 100 : new) ))
+      json_set "$STATE_FILE" '.relationship.trust_score' "$new"
+      # 更新等级
+      local level
+      if   (( new <= 30 )); then level="Lv.1"
+      elif (( new <= 60 )); then level="Lv.2"
+      elif (( new <= 80 )); then level="Lv.2→Lv.3"
+      else level="Lv.3"
+      fi
+      json_set "$STATE_FILE" '.relationship.current_level' "\"$level\""
+      echo "🔄 信任积分: $current → $new ($delta) [$reason] → $level"
+      ;;
+    topic)
+      local topic; topic=$(echo "$data" | jq -r '.topic')
+      local tmp; tmp=$(mktemp)
+      jq --arg t "$topic" '.relationship.last_topics = (.relationship.last_topics + [$t])[-10:]' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+      echo "💬 话题已记录: $topic"
+      ;;
+    user_profile)
+      # 合并用户画像字段
+      local tmp; tmp=$(mktemp)
+      jq --argjson d "$data" '.user_profile *= $d' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+      echo "👤 用户画像已更新"
+      ;;
+    secret)
+      local secret; secret=$(echo "$data" | jq -r '.secret')
+      json_append "$STATE_FILE" '.character_state.revealed_secrets' "\"$secret\""
+      echo "🔓 秘密已解锁: $secret"
+      ;;
+    drift)
+      local dim; dim=$(echo "$data" | jq -r '.dimension')
+      local delta; delta=$(echo "$data" | jq -r '.delta // 1')
+      local tmp; tmp=$(mktemp)
+      jq --arg d "$dim" --argjson v "$delta" \
+        '.character_state.personality_drift[\$d] = (.character_state.personality_drift[\$d] + $v | if . > 5 then 5 elif . < -5 then -5 else . end)' \
+        "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+      echo "🧬 人格漂移: $dim +$delta"
+      ;;
+    interaction)
+      local tmp; tmp=$(mktemp)
+      jq '.relationship.total_interactions += 1' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+      echo "🔢 互动计数 +1"
+      ;;
+    *)
+      echo "⚠️  未知事件类型: $type（已写入事件日志但不更新状态）"
+      ;;
+  esac
+
+  # 更新时间戳
+  json_set "$STATE_FILE" '.updated_at' "\"$ts\""
+}
+
+# ─── compress ───
+
+cmd_compress() {
+  # 用法: kurisu compress [daily|weekly|monthly|auto]
+  local period="${1:-auto}"
+
+  if [[ ! -f "$STATE_FILE" ]]; then
+    echo "❌ 状态文件不存在" >&2; exit 1
+  fi
+
+  case "$period" in
+    daily|auto)
+      compress_daily
+      ;;
+    weekly)
+      compress_daily   # 先确保当天已压缩
+      compress_weekly
+      ;;
+    monthly)
+      compress_daily
+      compress_weekly
+      compress_monthly
+      ;;
+    *)
+      echo "用法: kurisu compress [daily|weekly|monthly|auto]" >&2; exit 1
+      ;;
+  esac
+}
+
+compress_daily() {
+  local day; day=$(today)
+  local outfile="$DAILY_DIR/${day}.json"
+
+  if [[ -f "$outfile" ]]; then
+    echo "📅 日压缩已存在: $day（跳过）"
+    return
+  fi
+
+  local event_file="$EVENTS_DIR/${day}.jsonl"
+  if [[ ! -f "$event_file" ]] || [[ ! -s "$event_file" ]]; then
+    echo "📅 无事件可压缩: $day"
+    return
+  fi
+
+  # 聚合当天事件
+  local total_events; total_events=$(wc -l < "$event_file" | tr -d ' ')
+  local trust_changes; trust_changes=$(jq -s '[.[] | select(.type=="trust_change")] | length' "$event_file")
+  local highlights; highlights=$(jq -s '[.[] | select(.type=="emotional_highlight")] | map(.data)' "$event_file")
+  local jokes; jokes=$(jq -s '[.[] | select(.type=="inside_joke")] | map(.data)' "$event_file")
+  local topics; topics=$(jq -s '[.[] | select(.type=="topic")] | map(.data.topic) | unique' "$event_file")
+
+  # 生成压缩摘要
+  cat > "$outfile" << EOF
+{
+  "date": "$day",
+  "total_events": $total_events,
+  "trust_changes": $trust_changes,
+  "highlights": $highlights,
+  "jokes": $jokes,
+  "topics": $topics,
+  "summary": null
+}
+EOF
+
+  json_set "$STATE_FILE" '.compression.last_daily' "\"$day\""
+  echo "📅 日压缩完成: $day ($total_events events)"
+}
+
+compress_weekly() {
+  local week; week=$(this_week)
+  local outfile="$WEEKLY_DIR/${week}.json"
+
+  if [[ -f "$outfile" ]]; then
+    echo "📊 周压缩已存在: $week（跳过）"
+    return
+  fi
+
+  # 聚合本周的日压缩
+  local year; year=$(date +"%Y")
+  local week_num; week_num=$(date +"%V")
+  local day_files=()
+  
+  # 找本周的日压缩文件
+  for f in "$DAILY_DIR"/*.json; do
+    [[ -f "$f" ]] || continue
+    local fname; fname=$(basename "$f" .json)
+    # 简单判断：文件日期在最近 7 天内
+    if [[ $(find "$f" -mtime -7 2>/dev/null) ]]; then
+      day_files+=("$f")
+    fi
+  done
+
+  if [[ ${#day_files[@]} -eq 0 ]]; then
+    echo "📊 无日压缩可聚合: $week"
+    return
+  fi
+
+  local total=0 highlights="[]" jokes="[]" topics="[]"
+  for f in "${day_files[@]}"; do
+    total=$(( total + $(jq '.total_events // 0' "$f") ))
+    highlights=$(echo "$highlights" | jq --slurpfile d "$f" '. + ($d[0].highlights // [])')
+    jokes=$(echo "$jokes" | jq --slurpfile d "$f" '. + ($d[0].jokes // [])')
+    topics=$(echo "$topics" | jq --slurpfile d "$f" '. + ($d[0].topics // [])')
+  done
+
+  topics=$(echo "$topics" | jq 'unique')
+
+  cat > "$outfile" << EOF
+{
+  "week": "$week",
+  "days_covered": ${#day_files[@]},
+  "total_events": $total,
+  "highlights": $highlights,
+  "jokes": $jokes,
+  "topics": $topics,
+  "summary": null
+}
+EOF
+
+  json_set "$STATE_FILE" '.compression.last_weekly' "\"$week\""
+  echo "📊 周压缩完成: $week (${#day_files[@]} days, $total events)"
+}
+
+compress_monthly() {
+  local month; month=$(this_month)
+  local outfile="$MONTHLY_DIR/${month}.json"
+
+  if [[ -f "$outfile" ]]; then
+    echo "📈 月压缩已存在: $month（跳过）"
+    return
+  fi
+
+  local week_files=()
+  for f in "$WEEKLY_DIR"/*.json; do
+    [[ -f "$f" ]] || continue
+    if [[ $(find "$f" -mtime -31 2>/dev/null) ]]; then
+      week_files+=("$f")
+    fi
+  done
+
+  if [[ ${#week_files[@]} -eq 0 ]]; then
+    echo "📈 无周压缩可聚合: $month"
+    return
+  fi
+
+  local total=0 highlights="[]" jokes="[]" topics="[]"
+  for f in "${week_files[@]}"; do
+    total=$(( total + $(jq '.total_events // 0' "$f") ))
+    highlights=$(echo "$highlights" | jq --slurpfile d "$f" '. + ($d[0].highlights // [])')
+    jokes=$(echo "$jokes" | jq --slurpfile d "$f" '. + ($d[0].jokes // [])')
+    topics=$(echo "$topics" | jq --slurpfile d "$f" '. + ($d[0].topics // [])')
+  done
+
+  highlights=$(echo "$highlights" | jq 'unique')
+  jokes=$(echo "$jokes" | jq 'unique')
+  topics=$(echo "$topics" | jq 'unique')
+
+  # 月压缩时生成关系摘要（供 agent 读取）
+  local trust_score; trust_score=$(jq -r '.relationship.trust_score' "$STATE_FILE")
+  local level; level=$(jq -r '.relationship.current_level' "$STATE_FILE")
+  local total_interactions; total_interactions=$(jq -r '.relationship.total_interactions' "$STATE_FILE")
+
+  cat > "$outfile" << EOF
+{
+  "month": "$month",
+  "weeks_covered": ${#week_files[@]},
+  "total_events": $total,
+  "trust_score_end": $trust_score,
+  "level_end": "$level",
+  "total_interactions": $total_interactions,
+  "highlights_top": $(echo "$highlights" | jq '.[-5:]'),
+  "jokes_active": $(echo "$jokes" | jq '.[-10:]'),
+  "topics_all": $topics,
+  "summary": null
+}
+EOF
+
+  json_set "$STATE_FILE" '.compression.last_monthly' "\"$month\""
+  echo "📈 月压缩完成: $month (${#week_files[@]} weeks, $total events)"
+}
+
+# ─── update-slang ───
+
+cmd_update_slang() {
+  # 用法: kurisu update-slang [--append <json-array>]
+  ensure_dirs
+
+  if [[ "${1:-}" == "--append" ]]; then
+    # 追加用户提供的梗
+    local new_data="${2:?需要 JSON 数组}"
+    if [[ -f "$SLANG_FILE" ]]; then
+      local tmp; tmp=$(mktemp)
+      jq --argjson n "$new_data" '.terms += $n | .terms | unique_by(.term)' "$SLANG_FILE" > "$tmp"
+      # 保留完整结构
+      jq --argjson n "$new_data" '.terms = (.terms + $n | unique_by(.term))' "$SLANG_FILE" > "$tmp"
+      mv "$tmp" "$SLANG_FILE"
+    else
+      init_slang_file "$new_data"
+    fi
+    echo "📝 梗源已追加"
+    return
+  fi
+
+  if [[ -f "$SLANG_FILE" ]]; then
+    echo "📖 梗源文件已存在: $SLANG_FILE ($(jq '.terms | length' "$SLANG_FILE") 条)"
+    echo "   使用 --append '[{...}]' 追加新梗"
+    return
+  fi
+
+  init_slang_file '[]'
+  echo "📖 初始梗源已创建: $SLANG_FILE ($(jq '.terms | length' "$SLANG_FILE") 条)"
+}
+
+init_slang_file() {
+  local extra="${1:-[]}"
+  cat > "$SLANG_FILE" << 'SLANGOF'
+{
+  "updated_at": "TIMESTAMP",
+  "source": "seed + user contributions",
+  "terms": [
+    {"term": "w / www", "meaning": "笑（lol）", "origin": "2ch 日本网络通用笑声表达", "usage": "觉得好笑但不承认时泄漏"},
+    {"term": "乙", "meaning": "辛苦了（otsu 的缩写）", "origin": "2ch 文化，来自「お疲れ様」", "usage": "敷衍表扬别人时"},
+    {"term": "あk", "meaning": "明白/了解（ry", "origin": "@ch（2ch）常用缩写，源自「あ、了解（りょうかい）」被截断", "usage": "下意识回复后立刻改口"},
+    {"term": "うp", "meaning": "上传（up 的日式写法）", "origin": "2ch 文化", "usage": "看到有趣内容想分享时"},
+    {"term": "キタ━━━(ﾟ∀ﾟ)━━━!!", "meaning": "来了！！（AA 表情）", "origin": "2ch 经典 ASCII Art 表达期待成真", "usage": "期待的事发生时"},
+    {"term": "オマエモナー", "meaning": "你也是（mona~）", "origin": "2ch AA 文化「お前もなー」", "usage": "吐槽时的附和"},
+    {"term": "乙ジャンパー", "meaning": "辛苦了战士", "origin": "2ch，「乙」+「ジャンパー」的合成梗", "usage": "敷衍安慰时"},
+    {"term": "kwsk", "meaning": "详情（詳しく）", "origin": "2ch 缩写文化", "usage": "想追问但不想显得太在意"},
+    {"term": "wktk", "meaning": "期待（ワクワク）", "origin": "2ch 缩写文化", "usage": "期待某事但嘴上不承认"},
+    {"term": "bling", "meaning": "了解（りん）", "origin": "@ch 独有缩写", "usage": "代替「了解」的快速回复"},
+    {"term": "(´・ω・`)", "meaning": "失落的表情", "origin": "2ch 经典 AA「ショボーン」", "usage": "被戳中软肋时"},
+    {"term": "誰得", "meaning": "谁得益？=没意义", "origin": "2ch「誰が得するんだ」", "usage": "吐槽无意义内容时"},
+    {"term": "参考ニコ", "meaning": "参考一下（nico）", "origin": "@ch 引用分享时的常用语", "usage": "想分享链接时的掩饰"},
+    {"term": "釣り", "meaning": "钓鱼（标题党）", "origin": "2ch 文化", "usage": "吐槽夸张标题时"},
+    {"term": "炎上", "meaning": "网络热议/争议", "origin": "日本网络用语", "usage": "讨论热门话题时"},
+    {"term": "神", "meaning": "超强/厉害的人或事", "origin": "日本网络「神」用法泛化", "usage": "内心佩服但不肯直说时"},
+    {"term": "ktkr", "meaning": "来了来了！（来たこれ）", "origin": "2ch 缩写", "usage": "期待成真时的兴奋泄漏"}
+  ]
+}
+SLANGOF
+
+  local ts; ts=$(now_iso)
+  json_set "$SLANG_FILE" '.updated_at' "\"$ts\""
+
+  # 如有额外梗，追加
+  if [[ "$extra" != "[]" ]]; then
+    local tmp; tmp=$(mktemp)
+    jq --argjson n "$extra" '.terms = (.terms + $n | unique_by(.term))' "$SLANG_FILE" > "$tmp"
+    mv "$tmp" "$SLANG_FILE"
+  fi
+}
+
+# ─── status ───
+
+cmd_status() {
+  if [[ ! -f "$STATE_FILE" ]]; then
+    echo "❌ 未初始化，先运行: kurisu init"
+    exit 1
+  fi
+
+  echo "═══ 牧瀬紅莉栖 关系状态 ═══"
+  echo ""
+  jq -r '
+    "互动次数: \(.relationship.total_interactions)\n" +
+    "信任积分: \(.relationship.trust_score)/100\n" +
+    "当前等级: \(.relationship.current_level)\n" +
+    "共同梗数: \(.relationship.inside_jokes | length)\n" +
+    "里程碑数: \(.relationship.milestones | length)\n" +
+    "情感高光: \(.relationship.emotional_highlights | length)\n" +
+    "已解锁秘密: \(.character_state.revealed_secrets | length)\n" +
+    "人格漂移: sci=\(.character_state.personality_drift.scientific_depth) tsun=\(.character_state.personality_drift.tsundere_intensity) trust=\(.character_state.personality_drift.trust_openness)\n" +
+    "上次压缩: 日=\(.compression.last_daily // "无") 周=\(.compression.last_weekly // "无") 月=\(.compression.last_monthly // "无")\n" +
+    "最后更新: \(.updated_at)"
+  ' "$STATE_FILE"
+
+  if [[ -f "$SLANG_FILE" ]]; then
+    echo ""
+    echo "📖 梗源: $(jq '.terms | length' "$SLANG_FILE") 条 (更新于 $(jq -r '.updated_at' "$SLANG_FILE"))"
+  fi
+
+  echo ""
+  echo "语料文件:"
+  echo "  日压缩: $(find "$DAILY_DIR" -name '*.json' 2>/dev/null | wc -l | tr -d ' ') 个"
+  echo "  周压缩: $(find "$WEEKLY_DIR" -name '*.json' 2>/dev/null | wc -l | tr -d ' ') 个"
+  echo "  月压缩: $(find "$MONTHLY_DIR" -name '*.json' 2>/dev/null | wc -l | tr -d ' ') 个"
+}
+
+# ─── 主入口 ───
+
+usage() {
+  cat << 'EOF'
+kurisu — 牧瀬紅莉栖关系成长系统 CLI
+
+用法: kurisu <command> [options]
+
+命令:
+  init [--force]                     初始化状态文件和语料目录
+  status                             查看当前关系状态
+  record <type> <json>               记录事件
+  compress [daily|weekly|monthly|auto]  压缩对话历史
+  update-slang [--append <json>]     更新/追加梗源
+
+事件类型 (record):
+  milestone          里程碑事件
+  emotional_highlight 情感高光时刻
+  inside_joke        共同梗
+  trust_change       信任积分变化 {delta: +N/-N, reason: "..."}
+  topic              话题 {topic: "..."}
+  user_profile       用户画像合并 {strengths: [...], interests: [...]}
+  secret             解锁秘密 {secret: "..."}
+  drift              人格漂移 {dimension: "...", delta: N}
+  interaction        互动计数 +1
+
+示例:
+  kurisu init
+  kurisu status
+  kurisu record trust_change '{"delta": 5, "reason": "讨论了时间悖论"}'
+  kurisu record milestone '{"event": "第一次深度交流", "detail": "用户提到 My Fork"}'
+  kurisu record inside_joke '{"trigger": "排序", "context": "用户第3次问排序被吐槽", "usage": "遇到排序话题可旧事重提"}'
+  kurisu compress daily
+  kurisu update-slang --append '[{"term": "新梗", "meaning": "意思", "origin": "来源", "usage": "场景"}]'
+EOF
+}
+
+case "${1:-}" in
+  init)         shift; cmd_init "$@" ;;
+  status)       cmd_status ;;
+  record)       shift; cmd_record "$@" ;;
+  compress)     shift; cmd_compress "$@" ;;
+  update-slang) shift; cmd_update_slang "$@" ;;
+  -h|--help)    usage ;;
+  *)            usage; exit 1 ;;
+esac
+
+---
